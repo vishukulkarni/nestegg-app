@@ -616,17 +616,39 @@ COMPETITOR_DATA = {
 # ═════════════════════════════════════════════════════════════════════════════
 # GEMINI AGENT CALLS  (cached per unique input)
 # ═════════════════════════════════════════════════════════════════════════════
+def _get_api_key() -> str:
+    """
+    Resolve the Gemini API key from sidebar input or Streamlit secrets.
+    Called OUTSIDE cached functions — st.secrets and os.environ are not
+    reliably accessible inside @st.cache_data, and st.stop() inside a
+    cached function raises a StopException that gets silently swallowed,
+    making the button appear to do nothing.
+    """
+    # Sidebar text_input writes directly to os.environ in the main() flow
+    key = os.environ.get("GEMINI_API_KEY", "")
+    if not key:
+        # Fallback to Streamlit Secrets (for cloud deployment)
+        try:
+            key = st.secrets.get("GEMINI_API_KEY", "")
+        except Exception:
+            pass
+    return key
+
+
 def get_client():
-    try:
-        from google import genai
-        key = st.secrets.get("GEMINI_API_KEY","") or os.environ.get("GEMINI_API_KEY","")
-        if not key:
-            st.error("GEMINI_API_KEY not set. Add it in the sidebar or Streamlit Secrets.")
-            st.stop()
-        return genai.Client(api_key=key)
-    except ImportError:
-        st.error("google-genai not installed. Add it to requirements.txt.")
-        st.stop()
+    """
+    Return an initialised Gemini client.
+    Raises ValueError (not st.stop()) so errors surface correctly
+    even when called from inside a cached function.
+    """
+    from google import genai
+    key = _get_api_key()
+    if not key:
+        raise ValueError(
+            "GEMINI_API_KEY not set. Enter your key in the sidebar (⚙️ Settings)."
+        )
+    return genai.Client(api_key=key)
+
 
 @st.cache_data(show_spinner=False)
 def run_audit_agent(signal_json):
@@ -727,6 +749,7 @@ def run_negotiation_agent(audit_json, signal_json):
     from google.genai import types as gt
     audit  = json.loads(audit_json)
     signal = json.loads(signal_json)
+    # get_client() raises ValueError (not st.stop()) so it surfaces correctly
     client = get_client()
 
     flagged     = audit.get("flagged_subscriptions",[])
@@ -922,7 +945,16 @@ def main():
             help="Get a free key at aistudio.google.com/apikey",
         )
         if api_key_input:
+            prev_key = os.environ.get("GEMINI_API_KEY", "")
             os.environ["GEMINI_API_KEY"] = api_key_input
+            # If the key changed, clear the @st.cache_data cache so the
+            # new key is actually used (cached results are keyed on JSON
+            # inputs, not the API key, so stale failed results persist otherwise)
+            if api_key_input != prev_key:
+                run_audit_agent.clear()
+                run_negotiation_agent.clear()
+                for err_key in ["audit_error", "neg_error"]:
+                    st.session_state.pop(err_key, None)
             st.success("Key set ✓")
         st.markdown("---")
         st.markdown("""
@@ -1042,14 +1074,28 @@ def main():
     st.markdown("---")
     step_label(3, "Audit Agent — find savings")
 
+    # Show persistent error from a previous failed run
+    if st.session_state.get("audit_error"):
+        st.error(st.session_state["audit_error"])
+
     if st.button("🔍 Audit my subscriptions", type="primary", use_container_width=True):
+        # Validate API key BEFORE entering the cached function
+        # (st.stop() / st.error() don't work reliably inside @st.cache_data)
+        if not _get_api_key():
+            st.session_state["audit_error"] = (
+                "⚠️ Gemini API key not set. Enter your key in the sidebar (⚙️ Settings)."
+            )
+            st.rerun()
+        st.session_state.pop("audit_error", None)
         with st.spinner("Gemini 2.5 Flash is auditing your subscriptions…"):
             try:
                 audit = run_audit_agent(json.dumps(sig))
                 st.session_state["audit"] = audit
                 st.session_state.pop("neg", None)
+                st.session_state.pop("neg_error", None)
             except Exception as e:
-                st.error(f"Audit Agent error: {e}")
+                st.session_state["audit_error"] = f"Audit Agent error: {e}"
+                st.rerun()
 
     if "audit" not in st.session_state:
         return
@@ -1090,13 +1136,32 @@ def main():
     st.markdown("---")
     step_label(4, "Generate scripts & letters")
 
+    # Show persistent error from a previous failed negotiation run
+    if st.session_state.get("neg_error"):
+        st.error(st.session_state["neg_error"])
+
     if st.button("✍️ Generate negotiation scripts", type="primary", use_container_width=True):
+        # Validate API key BEFORE entering the cached function
+        if not _get_api_key():
+            st.session_state["neg_error"] = (
+                "⚠️ Gemini API key not set. Enter your key in the sidebar (⚙️ Settings)."
+            )
+            st.rerun()
+        # Guard: must have a non-empty flagged list or there's nothing to generate
+        if not flagged:
+            st.session_state["neg_error"] = (
+                "⚠️ No subscriptions were flagged by the Audit Agent. "
+                "Re-run the audit — it may have returned all items as 'monitor'."
+            )
+            st.rerun()
+        st.session_state.pop("neg_error", None)
         with st.spinner("Gemini 2.5 Flash is writing personalised scripts…"):
             try:
                 neg = run_negotiation_agent(json.dumps(audit), json.dumps(sig))
                 st.session_state["neg"] = neg
             except Exception as e:
-                st.error(f"Negotiation Agent error: {e}")
+                st.session_state["neg_error"] = f"Negotiation Agent error: {e}"
+                st.rerun()
 
     if "neg" not in st.session_state:
         return
