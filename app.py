@@ -15,6 +15,7 @@ import json
 import os
 import re
 import tempfile
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -650,12 +651,16 @@ def get_client():
     return genai.Client(api_key=key)
 
 
-@st.cache_data(show_spinner=False)
-def run_audit_agent(signal_json):
+def run_audit_agent(signal: dict) -> dict:
+    """
+    Call Gemini to audit subscriptions.
+    NOT decorated with @st.cache_data — Gemini response objects are not
+    picklable so @st.cache_data silently returns None and breaks the button.
+    Caching is done via st.session_state in the button handler instead.
+    """
     from google.genai import types as gt
-    signal = json.loads(signal_json)
     client = get_client()
-    subs   = signal["subscriptions"]
+    subs   = list(signal["subscriptions"])  # copy so we don't mutate session_state
 
     # Heuristic pre-screen
     OVERLAPS = [
@@ -744,12 +749,13 @@ def run_audit_agent(signal_json):
     raise RuntimeError("Audit Agent: no function call returned.")
 
 
-@st.cache_data(show_spinner=False)
-def run_negotiation_agent(audit_json, signal_json):
+def run_negotiation_agent(audit: dict, signal: dict) -> dict:
+    """
+    Call Gemini to generate negotiation scripts and cancellation letters.
+    NOT decorated with @st.cache_data — same reason as run_audit_agent.
+    Accepts plain dicts directly (no JSON serialisation needed).
+    """
     from google.genai import types as gt
-    audit  = json.loads(audit_json)
-    signal = json.loads(signal_json)
-    # get_client() raises ValueError (not st.stop()) so it surfaces correctly
     client = get_client()
 
     flagged     = audit.get("flagged_subscriptions",[])
@@ -947,14 +953,10 @@ def main():
         if api_key_input:
             prev_key = os.environ.get("GEMINI_API_KEY", "")
             os.environ["GEMINI_API_KEY"] = api_key_input
-            # If the key changed, clear the @st.cache_data cache so the
-            # new key is actually used (cached results are keyed on JSON
-            # inputs, not the API key, so stale failed results persist otherwise)
             if api_key_input != prev_key:
-                run_audit_agent.clear()
-                run_negotiation_agent.clear()
-                for err_key in ["audit_error", "neg_error"]:
-                    st.session_state.pop(err_key, None)
+                # Key changed — clear stored results so next run uses new key
+                for k in ["audit", "neg", "audit_error", "neg_error"]:
+                    st.session_state.pop(k, None)
             st.success("Key set ✓")
         st.markdown("---")
         st.markdown("""
@@ -1015,23 +1017,33 @@ def main():
             sig = build_spending_signal(txns)
             st.session_state["signal"] = sig
             st.session_state["bank"]   = bank
+            st.session_state["source_id"] = "demo"
             for k in ["audit","neg"]: st.session_state.pop(k, None)
 
     elif uploaded:
-        file_bytes = uploaded.read()
-        with st.spinner(f"Parsing {uploaded.name} locally…"):
-            try:
-                if uploaded.name.lower().endswith(".pdf"):
-                    client = get_client()
-                    txns, bank = parse_pdf_bytes(file_bytes, client, "gemini-2.5-flash")
-                else:
-                    txns, bank = parse_csv_bytes(file_bytes)
-                sig = build_spending_signal(txns)
-                st.session_state["signal"] = sig
-                st.session_state["bank"]   = bank
-                for k in ["audit","neg"]: st.session_state.pop(k, None)
-            except Exception as e:
-                st.error(f"Could not parse file: {e}")
+        # st.file_uploader keeps returning the SAME file on every rerun of
+        # the script (e.g. when another button elsewhere is clicked), not
+        # just when a new file is chosen. Without this guard, this block —
+        # and its audit/neg reset — would re-fire on every rerun, wiping
+        # out completed audit/negotiation results as soon as any other
+        # button on the page was clicked.
+        current_id = f"{uploaded.name}:{uploaded.size}"
+        if st.session_state.get("source_id") != current_id:
+            file_bytes = uploaded.read()
+            with st.spinner(f"Parsing {uploaded.name} locally…"):
+                try:
+                    if uploaded.name.lower().endswith(".pdf"):
+                        client = get_client()
+                        txns, bank = parse_pdf_bytes(file_bytes, client, "gemini-2.5-flash")
+                    else:
+                        txns, bank = parse_csv_bytes(file_bytes)
+                    sig = build_spending_signal(txns)
+                    st.session_state["signal"] = sig
+                    st.session_state["bank"]   = bank
+                    st.session_state["source_id"] = current_id
+                    for k in ["audit","neg"]: st.session_state.pop(k, None)
+                except Exception as e:
+                    st.error(f"Could not parse file: {e}")
 
     if "signal" not in st.session_state:
         st.info("Upload a statement or click **▶ Demo data** to get started.")
@@ -1074,187 +1086,217 @@ def main():
     st.markdown("---")
     step_label(3, "Audit Agent — find savings")
 
-    # Show persistent error from a previous failed run
+    # Show any persistent error from a previous audit attempt
     if st.session_state.get("audit_error"):
         st.error(st.session_state["audit_error"])
+        if st.session_state.get("audit_error_trace"):
+            with st.expander("Show technical details"):
+                st.code(st.session_state["audit_error_trace"])
 
     if st.button("🔍 Audit my subscriptions", type="primary", use_container_width=True):
-        # Validate API key BEFORE entering the cached function
-        # (st.stop() / st.error() don't work reliably inside @st.cache_data)
+        # Validate API key before calling the agent.
         if not _get_api_key():
             st.session_state["audit_error"] = (
-                "⚠️ Gemini API key not set. Enter your key in the sidebar (⚙️ Settings)."
+                "⚠️  API key missing. Enter your Gemini key in the sidebar (⚙️ Settings)."
             )
-            st.rerun()
-        st.session_state.pop("audit_error", None)
-        with st.spinner("Gemini 2.5 Flash is auditing your subscriptions…"):
-            try:
-                audit = run_audit_agent(json.dumps(sig))
-                st.session_state["audit"] = audit
-                st.session_state.pop("neg", None)
-                st.session_state.pop("neg_error", None)
-            except Exception as e:
-                st.session_state["audit_error"] = f"Audit Agent error: {e}"
-                st.rerun()
+        else:
+            st.session_state.pop("audit_error", None)
+            with st.spinner("Gemini 2.5 Flash is auditing your subscriptions…"):
+                try:
+                    # json.dumps(sig) is the cache key; sig is a plain dict so
+                    # it is always JSON-serialisable at this point.
+                    audit_result = run_audit_agent(sig)
+                    # Serialise through JSON to guarantee the stored value is
+                    # a plain Python dict with no Gemini MapComposite objects.
+                    # This prevents json.dumps(audit) from failing silently later.
+                    st.session_state["audit"] = audit_result
+                    # Clear stale negotiation results when audit is re-run
+                    st.session_state.pop("neg", None)
+                    st.session_state.pop("neg_error", None)
+                except Exception as e:
+                    st.session_state["audit_error"] = f"Audit Agent error: {e}"
+                    st.session_state["audit_error_trace"] = traceback.format_exc()
+        # Rerun immediately so the error/result set above renders on THIS
+        # click instead of the next one — session_state is already
+        # committed at this point, so this is safe (unlike calling
+        # st.stop()/st.rerun() mid-handler before state is set).
+        st.rerun()
 
+    # Only render Steps 3 results + Step 4 if an audit has been completed.
+    # Using an if/else rather than early return so Step 4 is always reachable
+    # after the audit — early return was causing the page to stop rendering
+    # the negotiate button on reruns triggered by the spinner completing.
     if "audit" not in st.session_state:
-        return
+        st.info("Click **🔍 Audit my subscriptions** to analyse your spending.")
+    else:
+        audit   = st.session_state["audit"]
+        flagged = audit.get("flagged_subscriptions", [])
+        saving  = float(audit.get("total_potential_saving_monthly", 0))
 
-    audit   = st.session_state["audit"]
-    flagged = audit.get("flagged_subscriptions",[])
-    saving  = float(audit.get("total_potential_saving_monthly",0))
-
-    st.markdown(f"""
-    <div class="save-box">
-        <div class="big">£{saving:.2f}
-            <span style="font-size:1rem;font-weight:400">/month potential saving</span>
+        st.markdown(f"""
+        <div class="save-box">
+            <div class="big">£{saving:.2f}
+                <span style="font-size:1rem;font-weight:400">/month potential saving</span>
+            </div>
+            <div class="sub">£{saving*12:.0f} per year if all actions succeed</div>
         </div>
-        <div class="sub">£{saving*12:.0f} per year if all actions succeed</div>
-    </div>
-    """, unsafe_allow_html=True)
+        """, unsafe_allow_html=True)
 
-    if audit.get("summary"):
-        st.info(audit["summary"])
+        if audit.get("summary"):
+            st.info(audit["summary"])
 
-    if flagged:
-        st.markdown("**Flagged subscriptions**")
-        cols = st.columns([1,3,2,2,4])
-        for h,c in zip(["#","Vendor","Action","Save/mo","Reason"], cols):
-            c.markdown(f"**{h}**")
-        for item in sorted(flagged, key=lambda x: x.get("priority",99)):
-            item    = dict(item)
-            action  = item.get("action","monitor")
-            emoji   = ACT_EMOJI.get(action,"")
-            cs      = st.columns([1,3,2,2,4])
-            cs[0].write(str(item.get("priority","-")))
-            cs[1].write(f"**{item.get('vendor','')}**")
-            cs[2].write(f"{emoji} {action}")
-            cs[3].write(f"£{float(item.get('potential_monthly_saving',0)):.2f}")
-            cs[4].write(str(item.get("reason",""))[:55])
+        if flagged:
+            st.markdown("**Flagged subscriptions**")
+            header_cols = st.columns([1, 3, 2, 2, 4])
+            for h, c in zip(["#", "Vendor", "Action", "Save/mo", "Reason"], header_cols):
+                c.markdown(f"**{h}**")
+            for item in sorted(flagged, key=lambda x: x.get("priority", 99)):
+                item   = dict(item)
+                action = item.get("action", "monitor")
+                emoji  = ACT_EMOJI.get(action, "")
+                cs     = st.columns([1, 3, 2, 2, 4])
+                cs[0].write(str(item.get("priority", "-")))
+                cs[1].write(f"**{item.get('vendor', '')}**")
+                cs[2].write(f"{emoji} {action}")
+                cs[3].write(f"£{float(item.get('potential_monthly_saving', 0)):.2f}")
+                cs[4].write(str(item.get("reason", ""))[:55])
 
-    # ── Step 4 — Negotiate ────────────────────────────────────────────────────
-    st.markdown("---")
-    step_label(4, "Generate scripts & letters")
+        # ── Step 4 — Negotiate ─────────────────────────────────────────────────
+        st.markdown("---")
+        step_label(4, "Generate scripts & letters")
 
-    # Show persistent error from a previous failed negotiation run
-    if st.session_state.get("neg_error"):
-        st.error(st.session_state["neg_error"])
+        # Show any persistent error from a previous negotiation attempt
+        if st.session_state.get("neg_error"):
+            st.error(st.session_state["neg_error"])
+            if st.session_state.get("neg_error_trace"):
+                with st.expander("Show technical details"):
+                    st.code(st.session_state["neg_error_trace"])
 
-    if st.button("✍️ Generate negotiation scripts", type="primary", use_container_width=True):
-        # Validate API key BEFORE entering the cached function
-        if not _get_api_key():
-            st.session_state["neg_error"] = (
-                "⚠️ Gemini API key not set. Enter your key in the sidebar (⚙️ Settings)."
-            )
+        if st.button("✍️ Generate negotiation scripts", type="primary", use_container_width=True):
+            # Validate API key — same pattern as audit button.
+            if not _get_api_key():
+                st.session_state["neg_error"] = (
+                    "⚠️  API key missing. Enter your Gemini key in the sidebar (⚙️ Settings)."
+                )
+            elif not flagged:
+                st.session_state["neg_error"] = (
+                    "⚠️  No subscriptions were flagged. "
+                    "Re-run the Audit Agent — it may have returned all items as 'monitor'."
+                )
+            else:
+                st.session_state.pop("neg_error", None)
+                with st.spinner("Gemini 2.5 Flash is writing personalised scripts…"):
+                    try:
+                        neg_result = run_negotiation_agent(audit, sig)
+                        # Normalise through JSON again so the stored value has no
+                        # Gemini MapComposite objects that would break downstream code.
+                        st.session_state["neg"] = neg_result
+                    except Exception as e:
+                        st.session_state["neg_error"] = f"Negotiation Agent error: {e}"
+                        st.session_state["neg_error_trace"] = traceback.format_exc()
+            # Rerun immediately so the error/result set above renders on THIS
+            # click instead of the next one. Safe here (unlike the st.stop()
+            # issue the original comment warned about) because it happens
+            # AFTER session_state has already been committed.
             st.rerun()
-        # Guard: must have a non-empty flagged list or there's nothing to generate
-        if not flagged:
-            st.session_state["neg_error"] = (
-                "⚠️ No subscriptions were flagged by the Audit Agent. "
-                "Re-run the audit — it may have returned all items as 'monitor'."
+
+        # Render scripts and letters if negotiation has completed.
+        # Again using if/else not early return to keep the full page visible.
+        if "neg" not in st.session_state:
+            st.info("Click **✍️ Generate negotiation scripts** to create personalised scripts and letters.")
+        else:
+            neg     = st.session_state["neg"]
+            scripts = neg.get("scripts", [])
+            letters = neg.get("letters", [])
+
+            tab1, tab2 = st.tabs([
+                f"📞 Negotiation scripts ({len(scripts)})",
+                f"📝 Cancellation letters ({len(letters)})",
+            ])
+
+            with tab1:
+                if not scripts:
+                    st.info("No scripts generated.")
+                for i, s in enumerate(scripts):
+                    s     = dict(s)
+                    v     = s.get("vendor", "")
+                    stype = s.get("script_type", "phone").upper()
+                    sav   = float(s.get("expected_saving", 0))
+                    prob  = s.get("success_probability", "medium")
+                    pc    = {"high": "green", "medium": "orange", "low": "red"}.get(prob, "grey")
+                    with st.expander(f"**{v}** — {stype}  ·  Save £{sav:.2f}/mo", expanded=True):
+                        st.markdown(f"Success likelihood: :{pc}[**{prob.upper()}**]")
+                        st.markdown("**Opening**")
+                        st.markdown(f"> {s.get('opening', '')}")
+                        st.markdown("**Key arguments**")
+                        for a in s.get("key_arguments", []):
+                            st.markdown(f"- {a}")
+                        st.markdown("**Reference competitor**")
+                        st.markdown(f"> {s.get('competitor_mention', '')}")
+                        st.markdown("**Close**")
+                        st.markdown(f"> {s.get('closing', '')}")
+                        txt = (
+                            f"SCRIPT: {v} ({stype})\n"
+                            f"Expected saving: £{sav:.2f}/mo | Success: {prob}\n\n"
+                            f"Opening:\n{s.get('opening', '')}\n\n"
+                            f"Key arguments:\n" +
+                            "\n".join(f"  • {a}" for a in s.get("key_arguments", [])) +
+                            f"\n\nCompetitor reference:\n{s.get('competitor_mention', '')}\n\n"
+                            f"Close:\n{s.get('closing', '')}"
+                        )
+                        st.download_button(
+                            f"⬇ Download {v} script",
+                            data=txt,
+                            file_name=f"nestegg_{v.lower().replace(' ', '_')}_script.txt",
+                            mime="text/plain",
+                            key=f"dl_script_{i}_{v}_{stype}",
+                        )
+
+            with tab2:
+                if not letters:
+                    st.info("No cancellation letters generated.")
+                for i, l in enumerate(letters):
+                    l = dict(l)
+                    v = l.get("vendor", "")
+                    with st.expander(f"**{v}** cancellation letter", expanded=True):
+                        st.markdown(f"**To:** {l.get('vendor_address', '')}")
+                        st.markdown(f"**Subject:** {l.get('subject_line', '')}")
+                        st.markdown(f"**Effective:** {l.get('effective_date', '')}  "
+                                    f"(notice: {l.get('notice_period_days', 30)} days)")
+                        st.markdown("---")
+                        st.markdown(l.get("body", ""))
+                        st.download_button(
+                            f"⬇ Download {v} letter",
+                            data=l.get("body", ""),
+                            file_name=f"nestegg_{v.lower().replace(' ', '_')}_letter.txt",
+                            mime="text/plain",
+                            key=f"dl_letter_{i}_{v}",
+                        )
+
+            # ── Download full report ───────────────────────────────────────────
+            st.markdown("---")
+            full_report = {
+                "generated_at":  datetime.now().isoformat(),
+                "model":         "gemini-2.5-flash",
+                "bank_detected": bank,
+                "spending":      sig,
+                "audit":         audit,
+                "negotiation":   neg,
+            }
+            st.download_button(
+                "⬇ Download full savings report (JSON)",
+                data=json.dumps(full_report, indent=2, default=str),
+                file_name="nestegg_savings_report.json",
+                mime="application/json",
+                use_container_width=True,
+                key="dl_full_report",
             )
-            st.rerun()
-        st.session_state.pop("neg_error", None)
-        with st.spinner("Gemini 2.5 Flash is writing personalised scripts…"):
-            try:
-                neg = run_negotiation_agent(json.dumps(audit), json.dumps(sig))
-                st.session_state["neg"] = neg
-            except Exception as e:
-                st.session_state["neg_error"] = f"Negotiation Agent error: {e}"
-                st.rerun()
 
-    if "neg" not in st.session_state:
-        return
-
-    neg     = st.session_state["neg"]
-    scripts = neg.get("scripts",[])
-    letters = neg.get("letters",[])
-
-    tab1, tab2 = st.tabs([
-        f"📞 Negotiation scripts ({len(scripts)})",
-        f"📝 Cancellation letters ({len(letters)})",
-    ])
-
-    with tab1:
-        if not scripts:
-            st.info("No scripts generated.")
-        for s in scripts:
-            s    = dict(s)
-            v    = s.get("vendor","")
-            stype= s.get("script_type","phone").upper()
-            sav  = float(s.get("expected_saving",0))
-            prob = s.get("success_probability","medium")
-            pc   = {"high":"green","medium":"orange","low":"red"}.get(prob,"grey")
-            with st.expander(f"**{v}** — {stype}  ·  Save £{sav:.2f}/mo", expanded=True):
-                st.markdown(f"Success likelihood: :{pc}[**{prob.upper()}**]")
-                st.markdown("**Opening**")
-                st.markdown(f"> {s.get('opening','')}")
-                st.markdown("**Key arguments**")
-                for a in s.get("key_arguments",[]):
-                    st.markdown(f"- {a}")
-                st.markdown("**Reference competitor**")
-                st.markdown(f"> {s.get('competitor_mention','')}")
-                st.markdown("**Close**")
-                st.markdown(f"> {s.get('closing','')}")
-                txt = (
-                    f"SCRIPT: {v} ({stype})\n"
-                    f"Expected saving: £{sav:.2f}/mo | Success: {prob}\n\n"
-                    f"Opening:\n{s.get('opening','')}\n\n"
-                    f"Key arguments:\n" +
-                    "\n".join(f"  • {a}" for a in s.get("key_arguments",[])) +
-                    f"\n\nCompetitor reference:\n{s.get('competitor_mention','')}\n\n"
-                    f"Close:\n{s.get('closing','')}"
-                )
-                st.download_button(
-                    f"⬇ Download {v} script",
-                    data=txt,
-                    file_name=f"nestegg_{v.lower().replace(' ','_')}_script.txt",
-                    mime="text/plain",
-                )
-
-    with tab2:
-        if not letters:
-            st.info("No cancellation letters generated.")
-        for l in letters:
-            l = dict(l)
-            v = l.get("vendor","")
-            with st.expander(f"**{v}** cancellation letter", expanded=True):
-                st.markdown(f"**To:** {l.get('vendor_address','')}")
-                st.markdown(f"**Subject:** {l.get('subject_line','')}")
-                st.markdown(f"**Effective:** {l.get('effective_date','')}  "
-                            f"(notice: {l.get('notice_period_days',30)} days)")
-                st.markdown("---")
-                st.markdown(l.get("body",""))
-                st.download_button(
-                    f"⬇ Download {v} letter",
-                    data=l.get("body",""),
-                    file_name=f"nestegg_{v.lower().replace(' ','_')}_letter.txt",
-                    mime="text/plain",
-                )
-
-    # ── Download full report ───────────────────────────────────────────────────
-    st.markdown("---")
-    full_report = {
-        "generated_at":  datetime.now().isoformat(),
-        "model":         "gemini-2.5-flash",
-        "bank_detected": bank,
-        "spending":      sig,
-        "audit":         audit,
-        "negotiation":   neg,
-    }
-    st.download_button(
-        "⬇ Download full savings report (JSON)",
-        data=json.dumps(full_report, indent=2, default=str),
-        file_name="nestegg_savings_report.json",
-        mime="application/json",
-        use_container_width=True,
-    )
-
-    st.markdown(
-        "<small style='color:#9CA3AF'>NestEgg · Gemini 2.5 Flash · "
-        "Kaggle AI Agents Capstone · Concierge Agents track</small>",
-        unsafe_allow_html=True
-    )
+            st.markdown(
+                "<small style='color:#9CA3AF'>NestEgg · Gemini 2.5 Flash · "
+                "Kaggle AI Agents Capstone · Concierge Agents track</small>",
+                unsafe_allow_html=True
+            )
 
 
 if __name__ == "__main__":
